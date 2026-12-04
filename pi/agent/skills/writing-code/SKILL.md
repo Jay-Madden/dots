@@ -13,6 +13,14 @@ user-invocable: false
 - Patches should be focused and concise.
 - Do one thing and do it well.
 
+## Prose
+
+- Be concise in replies, documentation, comments, and user-facing text.
+- Do not tack exposition or qualifications onto statements with commas, semicolons, colons, or dashes.
+- Avoid patterns like "<label>: <statement>, not <caveat>".
+- Include only task-relevant details. State essential caveats separately and briefly.
+- Do not explain labels or restate visible output unless asked.
+
 ## ASCII only
 
 - NEVER, under any fucking circumstances, use non-ASCII characters in code, comments, docs, commit messages, or any other text you write or edit. No em-dashes, no en-dashes, no smart quotes, no curly apostrophes, no ellipsis characters, no arrows, no bullets, no emoji, no accented letters, no Greek letters, no non-breaking spaces. ASCII only, full stop.
