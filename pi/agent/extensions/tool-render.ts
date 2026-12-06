@@ -13,6 +13,7 @@ const ERROR_LIGHTENING = 0.5;
 const ERROR_RED = parseColor("#ff7777");
 const BASH_PREVIEW_LINES = 5;
 const WRITE_PREVIEW_LINES = 10;
+
 interface ToolCallResult {
   status: string;
   durationMs?: number;
@@ -21,6 +22,7 @@ interface ToolCallResult {
   output?: string;
   diff?: string;
 }
+
 interface EditPreviewState {
   diff?: string;
   error?: string;
