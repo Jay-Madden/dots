@@ -1,8 +1,9 @@
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { generateDiffString, getLanguageFromPath, highlightCode, keyHint, renderDiff, type BashToolInput, type EditToolInput, type ExtensionAPI, type ExtensionContext, type Theme, type WriteToolInput } from "@earendil-works/pi-coding-agent";
-import { mixColors, parseColor, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { generateDiffString, getLanguageFromPath, highlightCode, keyHint, renderDiff, type AgentToolResult, type BashToolInput, type CodemodeToolDetails, type EditToolInput, type ExtensionAPI, type ExtensionContext, type Theme, type WriteToolInput } from "@earendil-works/pi-coding-agent";
+import { Container, mixColors, parseColor, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import prettier from "@prettier/sync";
 import { applyEditsToNormalizedContent, normalizeToLF, stripBom } from "./vendor/edit-diff.ts";
 
 export const HORIZONTAL_RULE = "\u2500";
@@ -13,6 +14,9 @@ const ERROR_LIGHTENING = 0.5;
 const ERROR_RED = parseColor("#ff7777");
 const BASH_PREVIEW_LINES = 5;
 const WRITE_PREVIEW_LINES = 10;
+const CODEMODE_PREVIEW_CALLS = 8;
+const CODEMODE_PREVIEW_LINES = 10;
+const CODEMODE_OUTPUT_PREVIEW_LINES = 5;
 
 interface ToolCallResult {
   status: string;
@@ -144,8 +148,8 @@ function renderEditCall(
   cwd: string,
   width: number,
 ): string {
-  const args = (editCall.arguments ?? {}) as Partial<EditToolInput>;
-  const rawPath = args.path ?? "?";
+  const pathArg = editCall.arguments?.path;
+  const rawPath = typeof pathArg === "string" ? pathArg : "?";
   const resolvedPath = resolve(cwd, rawPath);
   const relativePath = relative(cwd, resolvedPath);
   let path = rawPath;
@@ -212,8 +216,8 @@ function renderWriteCall(
   cwd: string,
   width: number,
 ): string {
-  const args = (writeCall.arguments ?? {}) as Partial<WriteToolInput>;
-  const rawPath = args.path ?? "?";
+  const pathArg = writeCall.arguments?.path;
+  const rawPath = typeof pathArg === "string" ? pathArg : "?";
   const resolvedPath = resolve(cwd, rawPath);
   const relativePath = relative(cwd, resolvedPath);
   let path = rawPath;
@@ -253,8 +257,8 @@ function renderReadCall(
   cwd: string,
   width: number,
 ): string {
-  const args = readCall.arguments as { path?: string; offset?: number | null; limit?: number | null };
-  const rawPath = args.path ?? "?";
+  const args = readCall.arguments as { path?: unknown; offset?: number | null; limit?: number | null };
+  const rawPath = typeof args.path === "string" ? args.path : "?";
   const resolvedPath = resolve(cwd, rawPath);
   const relativePath = relative(cwd, resolvedPath);
 
@@ -299,7 +303,7 @@ function renderReadCall(
 }
 
 class BashRow implements Component {
-  result: ToolCallResult | undefined;
+  private result: ToolCallResult | undefined;
   expanded = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private onTick: (() => void) | undefined;
@@ -313,7 +317,58 @@ class BashRow implements Component {
 
   constructor(public call: ToolCall, public theme: Theme) {}
 
-  startTimer(onTick: () => void) {
+  updateCall(args: ToolCall["arguments"], theme: Theme, onTick?: () => void) {
+    if (this.call.arguments !== args || this.theme !== theme) {
+      this.call = { ...this.call, arguments: args };
+      this.theme = theme;
+      this.invalidate();
+    }
+    if (onTick === undefined) {
+      this.stopTimer();
+      return;
+    }
+    if (this.result?.startedAt === undefined) {
+      this.result = { ...this.result, status: "running", startedAt: Date.now() };
+      this.invalidate();
+    }
+    this.startTimer(onTick);
+  }
+
+  setResult(result: AgentToolResult<unknown>, isPartial: boolean, isError: boolean, durationMs?: number) {
+    const status = isPartial ? "running" : isError ? "failed" : "complete";
+    const previous = this.result;
+    const startedAt = previous?.startedAt;
+    const bashResult: ToolCallResult = { status };
+    if (isPartial) {
+      if (startedAt !== undefined) {
+        bashResult.startedAt = startedAt;
+      }
+    } else {
+      const elapsed = durationMs ?? previous?.durationMs ?? (startedAt === undefined ? undefined : Date.now() - startedAt);
+      if (elapsed !== undefined) {
+        bashResult.durationMs = elapsed;
+      }
+      this.stopTimer();
+    }
+
+    const output = result.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text ?? "")
+      .join("\n");
+    if (output !== "") {
+      bashResult.output = output;
+    }
+    if (isError) {
+      const error = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim();
+      if (error !== undefined) {
+        bashResult.error = error;
+      }
+    }
+    this.result = bashResult;
+    this.invalidate();
+  }
+
+  private startTimer(onTick: () => void) {
     this.onTick = onTick;
     if (this.timer === undefined) {
       this.timer = setInterval(() => {
@@ -376,13 +431,32 @@ class BashRow implements Component {
 }
 
 class ReadRow implements Component {
-  result: ToolCallResult | undefined;
+  private result: ToolCallResult | undefined;
   expanded = false;
   private cachedWidth: number | undefined;
   private cachedExpanded: boolean | undefined;
   private cachedLines: string[] | undefined;
 
   constructor(public call: ToolCall, public theme: Theme, public cwd: string) {}
+
+  setResult(result: AgentToolResult<unknown>, isPartial: boolean, isError: boolean) {
+    const status = isPartial ? "running" : isError ? "failed" : "complete";
+    const output = result.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text ?? "")
+      .join("\n");
+    const readResult: ToolCallResult = { status };
+    if (isError) {
+      const error = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim();
+      if (error !== undefined) {
+        readResult.error = error;
+      }
+    } else if (output !== "") {
+      readResult.output = output;
+    }
+    this.result = readResult;
+    this.invalidate();
+  }
 
   invalidate() {
     this.cachedLines = undefined;
@@ -406,13 +480,40 @@ class ReadRow implements Component {
 }
 
 class WriteRow implements Component {
-  result: ToolCallResult | undefined;
+  private result: ToolCallResult | undefined;
   expanded = false;
   private cachedWidth: number | undefined;
   private cachedExpanded: boolean | undefined;
   private cachedLines: string[] | undefined;
 
   constructor(public call: ToolCall, public theme: Theme, public cwd: string) {}
+
+  updateCall(args: ToolCall["arguments"], theme: Theme, cwd: string, onPreview?: () => void) {
+    if (this.call.arguments !== args || this.theme !== theme || this.cwd !== cwd) {
+      this.call = { ...this.call, arguments: args };
+      this.theme = theme;
+      this.cwd = cwd;
+      this.invalidate();
+    }
+    onPreview?.();
+  }
+
+  setResult(result: AgentToolResult<unknown>, isPartial: boolean, isError: boolean) {
+    const status = isPartial ? "running" : isError ? "failed" : "complete";
+    const writeResult: ToolCallResult = { status };
+    if (isError) {
+      const output = result.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n");
+      const error = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim();
+      if (error !== undefined) {
+        writeResult.error = error;
+      }
+    }
+    this.result = writeResult;
+    this.invalidate();
+  }
 
   invalidate() {
     this.cachedLines = undefined;
@@ -424,9 +525,8 @@ class WriteRow implements Component {
     }
 
     const lines = [renderWriteCall(this.call, this.result, this.theme, this.cwd, width)];
-    const content = (this.call.arguments as Partial<WriteToolInput>).content;
-    const path = (this.call.arguments as Partial<WriteToolInput>).path ?? "";
-    if (content !== undefined && content !== "") {
+    const { content, path } = this.call.arguments ?? {};
+    if (typeof content === "string" && content !== "") {
       const contentLines = content.split(/\r?\n/);
       while (contentLines.length > 1 && contentLines[contentLines.length - 1] === "") {
         contentLines.pop();
@@ -434,7 +534,8 @@ class WriteRow implements Component {
 
       const hiddenLines = contentLines.length - WRITE_PREVIEW_LINES;
       const visibleLines = this.expanded ? contentLines : contentLines.slice(0, WRITE_PREVIEW_LINES);
-      lines.push(...renderToolOutput(visibleLines.join("\n"), path, this.theme, width));
+      const outputPath = typeof path === "string" ? path : "";
+      lines.push(...renderToolOutput(visibleLines.join("\n"), outputPath, this.theme, width));
       if (!this.expanded && hiddenLines > 0) {
         lines.push(
           this.theme.fg("muted", `     ... ${hiddenLines} more lines`) + renderExpandHint(this.theme),
@@ -449,12 +550,51 @@ class WriteRow implements Component {
 }
 
 class EditRow implements Component {
-  result: ToolCallResult | undefined;
-  preview: EditPreviewState | undefined;
+  private result: ToolCallResult | undefined;
+  expanded = false;
+  private preview: EditPreviewState | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
   constructor(public call: ToolCall, public theme: Theme, public cwd: string) {}
+
+  async updateCall(args: ToolCall["arguments"], theme: Theme, cwd: string, onPreview?: () => void) {
+    if (this.call.arguments !== args || this.theme !== theme || this.cwd !== cwd) {
+      this.call = { ...this.call, arguments: args };
+      this.theme = theme;
+      this.cwd = cwd;
+      this.invalidate();
+    }
+    if (onPreview !== undefined && this.preview === undefined) {
+      this.preview = {};
+      const { path, edits } = args as EditToolInput;
+      this.preview = await computePendingEditDiff(path, edits, cwd);
+      this.invalidate();
+      onPreview();
+    }
+  }
+
+  setResult(result: AgentToolResult<unknown>, isPartial: boolean, isError: boolean) {
+    const status = isPartial ? "running" : isError ? "failed" : "complete";
+    const editResult: ToolCallResult = { status };
+    if (isError) {
+      const output = result.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n");
+      const error = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim();
+      if (error !== undefined) {
+        editResult.error = error;
+      }
+    } else {
+      const details = result.details as { diff?: string } | undefined;
+      if (details?.diff !== undefined) {
+        editResult.diff = details.diff;
+      }
+    }
+    this.result = editResult;
+    this.invalidate();
+  }
 
   invalidate() {
     this.cachedLines = undefined;
@@ -476,16 +616,46 @@ class EditRow implements Component {
   }
 }
 
+interface CodemodeChildRow extends Component {
+  expanded: boolean;
+  setResult(result: AgentToolResult<unknown>, isPartial: boolean, isError: boolean, durationMs?: number): void;
+  stopTimer?(): void;
+}
+
+interface CodemodeChild {
+  call: ToolCall;
+  row?: CodemodeChildRow;
+}
+
+type CodemodeRow = {
+  call: ToolCall;
+  theme: Theme;
+  cwd: string;
+  expanded: boolean;
+  children: CodemodeChild[];
+  invalidate?: () => void;
+};
+
+type ToolGroupMessage = AssistantMessage | ToolResultMessage;
+
 export default function (pi: ExtensionAPI) {
   const readGroups: ReadRow[][] = [];
   const bashGroups: BashRow[][] = [];
   const writeGroups: WriteRow[][] = [];
   const editGroups: EditRow[][] = [];
+  const codemodeGroups: CodemodeRow[][] = [];
 
   const getReadRow = (toolCallId: string): ReadRow | undefined =>
     readGroups.flat().find((row) => row.call.id === toolCallId);
 
-  const updateReadGroups = (message: AssistantMessage, ctx: ExtensionContext) => {
+  const updateReadGroups = (message: ToolGroupMessage, ctx: ExtensionContext) => {
+    if (message.role === "toolResult") {
+      if (message.toolName === "read") {
+        const row = getReadRow(message.toolCallId);
+        row?.setResult({ content: message.content, details: message.details }, false, message.isError);
+      }
+      return;
+    }
     let group: ReadRow[] | undefined;
     for (const block of message.content) {
       if (block.type !== "toolCall") {
@@ -511,7 +681,14 @@ export default function (pi: ExtensionAPI) {
   const getWriteRow = (toolCallId: string): WriteRow | undefined =>
     writeGroups.flat().find((row) => row.call.id === toolCallId);
 
-  const updateWriteGroups = (message: AssistantMessage, ctx: ExtensionContext) => {
+  const updateWriteGroups = (message: ToolGroupMessage, ctx: ExtensionContext) => {
+    if (message.role === "toolResult") {
+      if (message.toolName === "write") {
+        const row = getWriteRow(message.toolCallId);
+        row?.setResult({ content: message.content, details: message.details }, false, message.isError);
+      }
+      return;
+    }
     let group: WriteRow[] | undefined;
     for (const block of message.content) {
       if (block.type !== "toolCall") {
@@ -537,7 +714,14 @@ export default function (pi: ExtensionAPI) {
   const getEditRow = (toolCallId: string): EditRow | undefined =>
     editGroups.flat().find((row) => row.call.id === toolCallId);
 
-  const updateEditGroups = (message: AssistantMessage, ctx: ExtensionContext) => {
+  const updateEditGroups = (message: ToolGroupMessage, ctx: ExtensionContext) => {
+    if (message.role === "toolResult") {
+      if (message.toolName === "edit") {
+        const row = getEditRow(message.toolCallId);
+        row?.setResult({ content: message.content, details: message.details }, false, message.isError);
+      }
+      return;
+    }
     let group: EditRow[] | undefined;
     for (const block of message.content) {
       if (block.type !== "toolCall") {
@@ -563,7 +747,14 @@ export default function (pi: ExtensionAPI) {
   const getBashRow = (toolCallId: string): BashRow | undefined =>
     bashGroups.flat().find((row) => row.call.id === toolCallId);
 
-  const updateBashGroups = (message: AssistantMessage, ctx: ExtensionContext) => {
+  const updateBashGroups = (message: ToolGroupMessage, ctx: ExtensionContext) => {
+    if (message.role === "toolResult") {
+      if (message.toolName === "bash") {
+        const row = getBashRow(message.toolCallId);
+        row?.setResult({ content: message.content, details: message.details }, false, message.isError, message.durationMs);
+      }
+      return;
+    }
     let group: BashRow[] | undefined;
     for (const block of message.content) {
       if (block.type !== "toolCall") {
@@ -586,19 +777,88 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  const getCodemodeRow = (toolCallId: string): CodemodeRow | undefined =>
+    codemodeGroups.flat().find((row) => row.call.id === toolCallId);
+
+  const updateCodemodeGroups = (message: ToolGroupMessage, ctx: ExtensionContext) => {
+    if (message.role === "toolResult") {
+      if (message.toolName !== "codemode" || message.nestedCalls === undefined) {
+        return;
+      }
+      const parent = getCodemodeRow(message.toolCallId);
+      if (parent === undefined) {
+        return;
+      }
+      const { theme, cwd } = parent;
+      for (const saved of message.nestedCalls.calls) {
+        if (saved.arguments === undefined || saved.status === "unfinished") {
+          continue;
+        }
+        const call: ToolCall = {
+          type: "toolCall",
+          id: saved.id,
+          name: saved.name,
+          arguments: saved.arguments,
+        };
+        let row: CodemodeChildRow;
+        switch (call.name) {
+          case "read":
+            row = new ReadRow(call, theme, cwd);
+            break;
+          case "bash":
+            row = new BashRow(call, theme);
+            break;
+          case "write":
+            row = new WriteRow(call, theme, cwd);
+            break;
+          case "edit":
+            row = new EditRow(call, theme, cwd);
+            break;
+          default:
+            continue;
+        }
+        const content: TextContent[] = saved.error === undefined ? [] : [{ type: "text", text: saved.error }];
+        row.setResult({ content, details: undefined }, false, saved.status === "error", saved.durationMs);
+        parent.children.push({ call, row });
+      }
+      return;
+    }
+
+    for (const calls of getToolCallGroups(message, "codemode")) {
+      let group = codemodeGroups.find((members) => members[0]?.call.id === calls[0]?.id);
+      if (group === undefined) {
+        group = [];
+        codemodeGroups.push(group);
+      }
+      for (const call of calls) {
+        if (!group.some((row) => row.call.id === call.id)) {
+          group.push({ call, theme: ctx.ui.theme, cwd: ctx.cwd, expanded: false, children: [] });
+        }
+      }
+    }
+  };
+
   const clearBashTimers = () => {
     for (const group of bashGroups) {
       for (const row of group) {
         row.stopTimer();
       }
     }
+    for (const group of codemodeGroups) {
+      for (const parent of group) {
+        for (const { row } of parent.children) {
+          row?.stopTimer?.();
+        }
+      }
+    }
   };
 
-  const groupToolCalls = (message: AssistantMessage, ctx: ExtensionContext) => {
+  const groupToolCalls = (message: ToolGroupMessage, ctx: ExtensionContext) => {
     updateReadGroups(message, ctx);
     updateWriteGroups(message, ctx);
     updateEditGroups(message, ctx);
     updateBashGroups(message, ctx);
+    updateCodemodeGroups(message, ctx);
   };
 
   const restoreToolCallGroups = (ctx: ExtensionContext) => {
@@ -607,8 +867,9 @@ export default function (pi: ExtensionAPI) {
     bashGroups.length = 0;
     writeGroups.length = 0;
     editGroups.length = 0;
+    codemodeGroups.length = 0;
     for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type === "message" && entry.message.role === "assistant") {
+      if (entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult")) {
         groupToolCalls(entry.message, ctx);
       }
     }
@@ -630,6 +891,7 @@ export default function (pi: ExtensionAPI) {
       updateWriteGroups(event.message, ctx);
       updateEditGroups(event.message, ctx);
       updateBashGroups(event.message, ctx);
+      updateCodemodeGroups(event.message, ctx);
     }
   });
 
@@ -639,6 +901,64 @@ export default function (pi: ExtensionAPI) {
     }
 
     groupToolCalls(event.message, ctx);
+  });
+
+  pi.on("tool_execution_start", async (event) => {
+    if (event.parentToolCallId === undefined) {
+      return;
+    }
+    const parent = getCodemodeRow(event.parentToolCallId);
+    if (parent === undefined) {
+      return;
+    }
+    const call: ToolCall = {
+      type: "toolCall",
+      id: event.toolCallId,
+      name: event.toolName,
+      arguments: event.args ?? {},
+    };
+    const child: CodemodeChild = { call };
+    parent.children.push(child);
+    if (call.name === "read") {
+      child.row = new ReadRow(call, parent.theme, parent.cwd);
+    } else if (call.name === "bash") {
+      child.row = new BashRow(call, parent.theme);
+      parent.invalidate?.();
+    } else if (call.name === "write") {
+      const row = new WriteRow(call, parent.theme, parent.cwd);
+      child.row = row;
+      row.updateCall(call.arguments, parent.theme, parent.cwd, parent.invalidate);
+    } else if (call.name === "edit") {
+      const row = new EditRow(call, parent.theme, parent.cwd);
+      child.row = row;
+      await row.updateCall(call.arguments, parent.theme, parent.cwd, parent.invalidate);
+    }
+  });
+
+  pi.on("tool_execution_update", (event) => {
+    if (event.parentToolCallId === undefined) {
+      return;
+    }
+    const parent = getCodemodeRow(event.parentToolCallId);
+    const child = parent?.children.find(({ call }) => call.id === event.toolCallId);
+    if (child?.row instanceof BashRow && parent !== undefined) {
+      child.row.updateCall(child.call.arguments, parent.theme, parent.invalidate);
+      child.row.setResult(event.partialResult, true, false);
+      parent.invalidate?.();
+    }
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    if (event.parentToolCallId === undefined) {
+      const parent = getCodemodeRow(event.toolCallId);
+      for (const { row } of parent?.children ?? []) {
+        row?.stopTimer?.();
+      }
+      return;
+    }
+    const parent = getCodemodeRow(event.parentToolCallId);
+    const child = parent?.children.find(({ call }) => call.id === event.toolCallId);
+    child?.row?.setResult(event.result, false, event.isError, event.durationMs);
   });
 
   pi.registerToolRenderer((toolName, next) => {
@@ -692,38 +1012,11 @@ export default function (pi: ExtensionAPI) {
       },
 
       renderResult(result, options, _theme, context) {
-        let status: string;
-        if (options.isPartial) {
-          status = "running";
-        } else if (context.isError) {
-          status = "failed";
-        } else {
-          status = "complete";
-        }
-        const output = result.content
-          .filter((part) => part.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n");
-
-        const readResult: ToolCallResult = { status };
-        if (!context.isError && output !== "") {
-          readResult.output = output;
-        }
-        if (context.isError) {
-          const errorMessage = output
-            .split(/\r?\n/)
-            .find((line) => line.trim() !== "")
-            ?.trim();
-          if (errorMessage !== undefined) {
-            readResult.error = errorMessage;
-          }
-        }
         const row = getReadRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing read row for tool call ${context.toolCallId}`);
         }
-        row.result = readResult;
-        row.invalidate();
+        row.setResult(result, options.isPartial, context.isError);
         return new Text("", 0, 0);
       },
     };
@@ -737,35 +1030,12 @@ export default function (pi: ExtensionAPI) {
     return {
       renderShell: "self",
       renderCall(args, theme, context) {
-        const fallbackCall = {
-          type: "toolCall",
-          id: context.toolCallId,
-          name: "bash",
-          arguments: args,
-        } as ToolCall;
-
         const row = getBashRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing bash row for tool call ${context.toolCallId}`);
         }
-        row.call = fallbackCall;
-        row.theme = theme;
-
-        const bashState = context.state as { startedAt?: number };
-        if (context.executionStarted && context.isPartial && bashState.startedAt === undefined) {
-          bashState.startedAt = Date.now();
-        }
-        if (context.isPartial && bashState.startedAt !== undefined) {
-          if (row.result !== undefined) {
-            row.result.startedAt = bashState.startedAt;
-          } else {
-            row.result = { status: "running", startedAt: bashState.startedAt };
-          }
-          row.startTimer(context.invalidate);
-        } else {
-          row.stopTimer();
-        }
-        row.invalidate();
+        const onTick = context.executionStarted && context.isPartial ? context.invalidate : undefined;
+        row.updateCall(args as BashToolInput, theme, onTick);
 
         return {
           invalidate() {
@@ -788,58 +1058,11 @@ export default function (pi: ExtensionAPI) {
       },
 
       renderResult(result, options, _theme, context) {
-        let status: string;
-        if (options.isPartial) {
-          status = "running";
-        } else if (context.isError) {
-          status = "failed";
-        } else {
-          status = "complete";
-        }
-        const output = result.content
-          .filter((part) => part.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n");
-
         const row = getBashRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing bash row for tool call ${context.toolCallId}`);
         }
-        const previousResult = row.result;
-        const bashState = context.state as { startedAt?: number };
-        const startedAt = previousResult?.startedAt ?? bashState.startedAt;
-        const bashResult: ToolCallResult = { status };
-        if (status === "running") {
-          if (startedAt !== undefined) {
-            bashResult.startedAt = startedAt;
-          }
-        } else if (context.durationMs !== undefined) {
-          bashResult.durationMs = context.durationMs;
-        } else if (previousResult?.durationMs !== undefined) {
-          bashResult.durationMs = previousResult.durationMs;
-        } else if (startedAt !== undefined && (previousResult === undefined || previousResult.status === "running")) {
-          bashResult.durationMs = Date.now() - startedAt;
-        }
-        if (output !== "") {
-          bashResult.output = output;
-        }
-        if (context.isError) {
-          const errorMessage = output
-            .split(/\r?\n/)
-            .find((line) => line.trim() !== "")
-            ?.trim();
-          if (errorMessage !== undefined) {
-            bashResult.error = errorMessage;
-          }
-        }
-
-        row.result = bashResult;
-        row.invalidate();
-        if (status === "running" && startedAt !== undefined) {
-          row.startTimer(context.invalidate);
-        } else {
-          row.stopTimer();
-        }
+        row.setResult(result, options.isPartial, context.isError, context.durationMs);
         return new Text("", 0, 0);
       },
     };
@@ -853,21 +1076,11 @@ export default function (pi: ExtensionAPI) {
     return {
       renderShell: "self",
       renderCall(args, theme, context) {
-        const fallbackCall = {
-          type: "toolCall",
-          id: context.toolCallId,
-          name: "write",
-          arguments: args,
-        } as ToolCall;
-
         const row = getWriteRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing write row for tool call ${context.toolCallId}`);
         }
-        row.call = fallbackCall;
-        row.theme = theme;
-        row.cwd = context.cwd;
-        row.invalidate();
+        row.updateCall(args as WriteToolInput, theme, context.cwd);
 
         return {
           invalidate() {
@@ -889,34 +1102,11 @@ export default function (pi: ExtensionAPI) {
         };
       },
       renderResult(result, options, _theme, context) {
-        let status: string;
-        if (options.isPartial) {
-          status = "running";
-        } else if (context.isError) {
-          status = "failed";
-        } else {
-          status = "complete";
-        }
-        const output = result.content
-          .filter((part) => part.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n");
-        const writeResult: ToolCallResult = { status };
-        if (context.isError) {
-          const errorMessage = output
-            .split(/\r?\n/)
-            .find((line) => line.trim() !== "")
-            ?.trim();
-          if (errorMessage !== undefined) {
-            writeResult.error = errorMessage;
-          }
-        }
         const row = getWriteRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing write row for tool call ${context.toolCallId}`);
         }
-        row.result = writeResult;
-        row.invalidate();
+        row.setResult(result, options.isPartial, context.isError);
         return new Text("", 0, 0);
       },
     };
@@ -930,34 +1120,12 @@ export default function (pi: ExtensionAPI) {
     return {
       renderShell: "self",
       renderCall(args, theme, context) {
-        const fallbackCall = {
-          type: "toolCall",
-          id: context.toolCallId,
-          name: "edit",
-          arguments: args,
-        } as ToolCall;
-
         const row = getEditRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing edit row for tool call ${context.toolCallId}`);
         }
-        row.call = fallbackCall;
-        row.theme = theme;
-        row.cwd = context.cwd;
-        row.invalidate();
-
-        if (context.argsComplete && context.isPartial && row.preview === undefined) {
-          const input = row.call.arguments as EditToolInput;
-          row.preview = {};
-          void computePendingEditDiff(input.path, input.edits, context.cwd).then((preview) => {
-            if (getEditRow(context.toolCallId) !== row) {
-              return;
-            }
-            row.preview = preview;
-            row.invalidate();
-            context.invalidate();
-          });
-        }
+        const onPreview = context.argsComplete && context.isPartial ? context.invalidate : undefined;
+        void row.updateCall(args as EditToolInput, theme, context.cwd, onPreview);
 
         return {
           invalidate() {
@@ -978,40 +1146,159 @@ export default function (pi: ExtensionAPI) {
         };
       },
       renderResult(result, options, _theme, context) {
-        let status: string;
-        if (options.isPartial) {
-          status = "running";
-        } else if (context.isError) {
-          status = "failed";
-        } else {
-          status = "complete";
-        }
-        const output = result.content
-          .filter((part) => part.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n");
-        const editResult: ToolCallResult = { status };
-        if (context.isError) {
-          const errorMessage = output
-            .split(/\r?\n/)
-            .find((line) => line.trim() !== "")
-            ?.trim();
-          if (errorMessage !== undefined) {
-            editResult.error = errorMessage;
-          }
-        } else {
-          const details = result.details as { diff?: string } | undefined;
-          if (details?.diff !== undefined) {
-            editResult.diff = details.diff;
-          }
-        }
         const row = getEditRow(context.toolCallId);
         if (row === undefined) {
           throw new Error(`Missing edit row for tool call ${context.toolCallId}`);
         }
-        row.result = editResult;
-        row.invalidate();
+        row.setResult(result, options.isPartial, context.isError);
         return new Text("", 0, 0);
+      },
+    };
+  });
+
+  pi.registerToolRenderer((toolName, next) => {
+    if (toolName !== "codemode") {
+      return next();
+    }
+
+    const stock = next();
+    const stockRenderResult = stock?.renderResult;
+    if (stockRenderResult === undefined) {
+      return stock;
+    }
+
+    return {
+      renderShell: "self",
+      renderCall(args, theme, context) {
+        const parent = getCodemodeRow(context.toolCallId);
+        if (parent !== undefined) {
+          parent.invalidate = context.invalidate;
+        }
+        let code = (args as { code?: string } | undefined)?.code ?? "";
+        if (context.argsComplete || !context.isPartial) {
+          try {
+            code = prettier.format(code, { parser: "babel" });
+          } catch {
+            // Keep the original source visible if formatting fails.
+          }
+        }
+        let indicator = theme.fg("text", PENDING_CIRCLE);
+        if (context.isError) {
+          const lighterError = mixColors(theme.colors.error, ERROR_RED, ERROR_LIGHTENING);
+          indicator = theme.style(STATUS_CIRCLE, { fg: lighterError });
+        } else if (!context.isPartial) {
+          indicator = theme.fg("success", STATUS_CIRCLE);
+        }
+
+        return {
+          invalidate() {},
+          render(width: number) {
+            const lines = [truncateToWidth(` ${indicator} ${theme.fg("toolTitle", "codemode")}`, width)];
+            if (typeof code === "string" && code !== "" && width > 5) {
+              const script = renderToolOutput(code.replace(/\t/g, "   ").trimEnd(), "codemode.js", theme, width);
+              const shown = context.expanded ? script : script.slice(0, CODEMODE_PREVIEW_LINES);
+              lines.push(...shown);
+              if (shown.length < script.length) {
+                const hidden = theme.fg("muted", `     ... ${script.length - shown.length} more lines`);
+                lines.push(truncateToWidth(hidden + renderExpandHint(theme), width));
+              }
+              lines.push("");
+            }
+            const group = codemodeGroups.find((members) => members.some((row) => row.call.id === context.toolCallId));
+            if (group !== undefined && group[0]?.call.id !== context.toolCallId) {
+              return lines;
+            }
+            return [theme.fg("dim", HORIZONTAL_RULE.repeat(width)), ...lines];
+          },
+        };
+      },
+      renderResult(result, options, theme, context) {
+        const parent = getCodemodeRow(context.toolCallId);
+        const details = result.details as CodemodeToolDetails | undefined;
+        const stockContext = { ...context, lastComponent: undefined };
+        let json: string | undefined;
+        if (!options.isPartial && !context.isError && result.content.length === 2) {
+          try {
+            const { text } = result.content[1] as TextContent;
+            const value: unknown = JSON.parse(text);
+            if (value !== null && typeof value === "object") {
+              json = prettier.format(text, { parser: "json" }).trimEnd();
+            }
+          } catch {
+            // Leave mixed or invalid JSON output to the stock renderer.
+          }
+        }
+
+        const rows: CodemodeChildRow[] = [];
+        const calls = details?.calls?.filter((summary) => {
+          const row = parent?.children.find(({ call }) => call.id === summary.id)?.row;
+          if (row === undefined) {
+            return true;
+          }
+          row.expanded = options.expanded;
+          rows.push(row);
+          return false;
+        });
+        if (options.isPartial && parent !== undefined && details?.calls !== undefined) {
+          for (const { call, row } of parent.children) {
+            if (row !== undefined && !details.calls.some(({ id }) => id === call.id)) {
+              row.expanded = options.expanded;
+              rows.push(row);
+            }
+          }
+        }
+        const stockResult = calls === undefined ? result : { ...result, details: { ...details, calls } };
+        if (rows.length === 0 && json === undefined) {
+          return stockRenderResult(stockResult, options, theme, stockContext);
+        }
+
+        const component = new Container();
+        const shown = options.expanded ? rows : rows.slice(-CODEMODE_PREVIEW_CALLS);
+        if (shown.length < rows.length) {
+          const hidden = theme.fg("muted", `    ... ${rows.length - shown.length} earlier calls`);
+          component.addChild(new Text(hidden + renderExpandHint(theme), 0, 0));
+        }
+        for (const row of shown) {
+          component.addChild({
+            invalidate() {
+              row.invalidate();
+            },
+            render(width: number) {
+              if (width <= 2) {
+                return row.render(width);
+              }
+              return row.render(width - 2).map((line) => `  ${line}`);
+            },
+          });
+        }
+        if (json === undefined) {
+          component.addChild(stockRenderResult(stockResult, options, theme, stockContext));
+        } else {
+          component.addChild(stockRenderResult({ ...stockResult, content: [] }, options, theme, {
+            ...stockContext,
+            durationMs: undefined,
+          }));
+          const formatted = json;
+          component.addChild({
+            invalidate() {},
+            render(width: number) {
+              const lines = ["", truncateToWidth(theme.fg("muted", "  output"), width)];
+              if (width <= 5) {
+                return lines;
+              }
+              const output = renderToolOutput(formatted, "output.json", theme, width);
+              const visible = options.expanded ? output : output.slice(0, CODEMODE_OUTPUT_PREVIEW_LINES);
+              lines.push(...visible);
+              if (visible.length < output.length) {
+                const hidden = theme.fg("muted", `     ... ${output.length - visible.length} more lines`);
+                lines.push(truncateToWidth(hidden + renderExpandHint(theme), width));
+              }
+              return lines;
+            },
+          });
+          component.addChild(stockRenderResult({ ...result, content: [], details: undefined }, options, theme, stockContext));
+        }
+        return component;
       },
     };
   });
