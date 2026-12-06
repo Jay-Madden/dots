@@ -638,6 +638,50 @@ type CodemodeRow = {
 
 type ToolGroupMessage = AssistantMessage | ToolResultMessage;
 
+function renderCodemodeSummary(summary: CodemodeToolDetails["calls"][number], theme: Theme, expanded: boolean): Component {
+
+  let indicator = theme.fg("text", PENDING_CIRCLE);
+  if (summary.status === "ok") {
+    indicator = theme.fg("success", STATUS_CIRCLE);
+  } else if (summary.status === "error") {
+    const lighterError = mixColors(theme.colors.error, ERROR_RED, ERROR_LIGHTENING);
+    indicator = theme.style(STATUS_CIRCLE, { fg: lighterError });
+  } else if (summary.status === "cancelled") {
+    indicator = theme.fg("muted", PENDING_CIRCLE);
+  }
+
+  let line = ` ${indicator} ${theme.fg("toolTitle", summary.name)}`;
+  if (summary.status === "cancelled") {
+    line += ` ${theme.fg("muted", "cancelled")}`;
+  }
+
+  if (summary.durationMs !== undefined) {
+    const elapsed = summary.durationMs < 1000
+      ? `${Math.round(summary.durationMs)}ms` : `${(summary.durationMs / 1000).toFixed(1)}s`;
+    line += ` ${theme.fg("muted", `(${elapsed})`)}`;
+  }
+
+  if (summary.cost !== undefined) {
+    line += ` ${theme.fg("muted", `$${summary.cost.toPrecision(2)}`)}`;
+  }
+
+  if (summary.args && summary.args !== "{}") {
+    line += ` ${theme.fg("accent", summary.args)}`;
+  }
+
+  if (expanded) {
+    const error = summary.error?.split("\n").map((part) => `     ${theme.fg("error", part)}`).join("\n");
+    return new Text(error ? `${line}\n${error}` : line, 0, 0);
+  }
+
+  return {
+    invalidate() {},
+    render(width: number) {
+      return [truncateToWidth(line, width)];
+    },
+  };
+}
+
 export default function (pi: ExtensionAPI) {
   const readGroups: ReadRow[][] = [];
   const bashGroups: BashRow[][] = [];
@@ -1229,15 +1273,13 @@ export default function (pi: ExtensionAPI) {
           }
         }
 
-        const rows: CodemodeChildRow[] = [];
-        const calls = details?.calls?.filter((summary) => {
+        const rows: Component[] = (details?.calls ?? []).map((summary) => {
           const row = parent?.children.find(({ call }) => call.id === summary.id)?.row;
           if (row === undefined) {
-            return true;
+            return renderCodemodeSummary(summary, theme, options.expanded);
           }
           row.expanded = options.expanded;
-          rows.push(row);
-          return false;
+          return row;
         });
         if (options.isPartial && parent !== undefined && details?.calls !== undefined) {
           for (const { call, row } of parent.children) {
@@ -1247,7 +1289,7 @@ export default function (pi: ExtensionAPI) {
             }
           }
         }
-        const stockResult = calls === undefined ? result : { ...result, details: { ...details, calls } };
+        const stockResult = details === undefined ? result : { ...result, details: { ...details, calls: [] } };
         if (rows.length === 0 && json === undefined) {
           return stockRenderResult(stockResult, options, theme, stockContext);
         }
