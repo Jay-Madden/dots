@@ -627,6 +627,13 @@ interface CodemodeChild {
   row?: CodemodeChildRow;
 }
 
+type CodemodePreviewCache = {
+  source: string;
+  width: number;
+  theme: Theme;
+  lines: string[];
+};
+
 type CodemodeRow = {
   call: ToolCall;
   theme: Theme;
@@ -634,6 +641,8 @@ type CodemodeRow = {
   expanded: boolean;
   children: CodemodeChild[];
   formattedScript?: string;
+  cachedScriptPreview?: CodemodePreviewCache;
+  cachedOutputPreview?: CodemodePreviewCache;
   invalidate?: () => void;
 };
 
@@ -1240,12 +1249,24 @@ export default function (pi: ExtensionAPI) {
           indicator = theme.fg("success", STATUS_CIRCLE);
         }
 
+        let cachedScriptPreview = parent?.cachedScriptPreview;
         return {
           invalidate() {},
           render(width: number) {
             const lines = [truncateToWidth(` ${indicator} ${theme.fg("toolTitle", "codemode")}`, width)];
             if (typeof code === "string" && code !== "" && width > 5) {
-              const script = renderToolOutput(code.replace(/\t/g, "   ").trimEnd(), "codemode.js", theme, width);
+              if (cachedScriptPreview?.source !== code || cachedScriptPreview.width !== width || cachedScriptPreview.theme !== theme) {
+                cachedScriptPreview = {
+                  source: code,
+                  width,
+                  theme,
+                  lines: renderToolOutput(code.replace(/\t/g, "   ").trimEnd(), "codemode.js", theme, width),
+                };
+                if (parent !== undefined) {
+                  parent.cachedScriptPreview = cachedScriptPreview;
+                }
+              }
+              const script = cachedScriptPreview.lines;
               const shown = context.expanded ? script : script.slice(0, CODEMODE_PREVIEW_LINES);
               lines.push(...shown);
               if (shown.length < script.length) {
@@ -1333,6 +1354,7 @@ export default function (pi: ExtensionAPI) {
             durationMs: undefined,
           }));
           const formatted = json;
+          let cachedOutputPreview = parent?.cachedOutputPreview;
           component.addChild({
             invalidate() {},
             render(width: number) {
@@ -1340,7 +1362,18 @@ export default function (pi: ExtensionAPI) {
               if (width <= 5) {
                 return lines;
               }
-              const output = new Text(formatted, 0, 0).render(width - 5).map((line) => `     ${line}`);
+              if (cachedOutputPreview?.source !== formatted || cachedOutputPreview.width !== width || cachedOutputPreview.theme !== theme) {
+                cachedOutputPreview = {
+                  source: formatted,
+                  width,
+                  theme,
+                  lines: new Text(formatted, 0, 0).render(width - 5).map((line) => `     ${line}`),
+                };
+                if (parent !== undefined) {
+                  parent.cachedOutputPreview = cachedOutputPreview;
+                }
+              }
+              const output = cachedOutputPreview.lines;
               const visible = options.expanded ? output : output.slice(0, CODEMODE_OUTPUT_PREVIEW_LINES);
               lines.push(...visible);
               if (visible.length < output.length) {
