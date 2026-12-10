@@ -1,12 +1,11 @@
 {
-  "lastChangelogVersion": "1.5.0",
+  "lastChangelogVersion": "1.7.0",
   "defaultThinkingLevel": "medium",
   "outputPad": 1,
   "editorPaddingX": 1,
   "theme": "kanagawa-wave",
   "steeringMode": "all",
   "followUpMode": "all",
-  "showCacheMissNotices": true,
   "enableInstallTelemetry": true,
   "collapseChangelog": true,
   "quietStartup": true,
@@ -14,5 +13,11 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultModel": "azure/openai/gpt-5.6-sol"
+  "defaultModel": "azure/openai/gpt-5.6-sol",
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  }
 }

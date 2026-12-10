@@ -633,6 +633,7 @@ type CodemodeRow = {
   cwd: string;
   expanded: boolean;
   children: CodemodeChild[];
+  formattedScript?: string;
   invalidate?: () => void;
 };
 
@@ -1219,11 +1220,16 @@ export default function (pi: ExtensionAPI) {
           parent.invalidate = context.invalidate;
         }
         let code = (args as { code?: string } | undefined)?.code ?? "";
-        if (context.argsComplete || !context.isPartial) {
+        if (parent?.formattedScript !== undefined) {
+          code = parent.formattedScript;
+        } else if (context.argsComplete || !context.isPartial) {
           try {
             code = prettier.format(code, { parser: "babel" });
           } catch {
             // Keep the original source visible if formatting fails.
+          }
+          if (parent !== undefined) {
+            parent.formattedScript = code;
           }
         }
         let indicator = theme.fg("text", PENDING_CIRCLE);
