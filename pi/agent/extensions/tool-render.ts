@@ -16,7 +16,7 @@ const BASH_PREVIEW_LINES = 5;
 const WRITE_PREVIEW_LINES = 10;
 const CODEMODE_PREVIEW_CALLS = 8;
 const CODEMODE_PREVIEW_LINES = 10;
-const CODEMODE_OUTPUT_PREVIEW_LINES = 5;
+const CODEMODE_OUTPUT_PREVIEW_LINES = 12;
 
 interface ToolCallResult {
   status: string;
@@ -1264,10 +1264,16 @@ export default function (pi: ExtensionAPI) {
         if (!options.isPartial && !context.isError && result.content.length === 2) {
           try {
             const { text } = result.content[1] as TextContent;
-            const value: unknown = JSON.parse(text);
-            if (value !== null && typeof value === "object") {
-              json = prettier.format(text, { parser: "json" }).trimEnd();
-            }
+            const blocks = text.split(/(?=^==> text \d+\/\d+ <==\n)/m);
+            json = blocks.map((block) => {
+              const marker = block.match(/^==> text (\d+)\/\d+ <==\n/);
+              let formatted = block.slice(marker?.[0].length ?? 0).trimEnd();
+              try {
+                formatted = highlightCode(JSON.stringify(JSON.parse(formatted), null, 2), "json").join("\n");
+              } catch {}
+              const prefix = marker ? `${marker[1]} \u203a ` : blocks.length === 1 ? "1 \u203a " : "";
+              return prefix + formatted.replace(/\n/g, `\n${" ".repeat(prefix.length)}`);
+            }).join("\n\n");
           } catch {
             // Leave mixed or invalid JSON output to the stock renderer.
           }
@@ -1324,11 +1330,11 @@ export default function (pi: ExtensionAPI) {
           component.addChild({
             invalidate() {},
             render(width: number) {
-              const lines = ["", truncateToWidth(theme.fg("muted", "  output"), width)];
+              const lines = [""];
               if (width <= 5) {
                 return lines;
               }
-              const output = renderToolOutput(formatted, "output.json", theme, width);
+              const output = new Text(formatted, 0, 0).render(width - 5).map((line) => `     ${line}`);
               const visible = options.expanded ? output : output.slice(0, CODEMODE_OUTPUT_PREVIEW_LINES);
               lines.push(...visible);
               if (visible.length < output.length) {
