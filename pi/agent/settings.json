@@ -11,5 +11,8 @@
   "collapseChangelog": true,
   "quietStartup": true,
   "defaultProvider": "inference.nvidia.com",
+  "defaultTools": [
+    "+codemode"
+  ],
   "defaultModel": "azure/openai/gpt-5.6-sol"
 }
