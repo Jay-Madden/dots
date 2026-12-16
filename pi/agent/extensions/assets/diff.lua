@@ -244,6 +244,9 @@ local function render_hunks(bufnr, hunks)
 
       extmark.virt_lines = virtual_lines
       extmark.virt_lines_above = hunk.new_start <= line_count
+      if vim.fn.has("nvim-0.13") == 1 then
+        extmark.virt_lines_overflow = "auto"
+      end
     end
 
     if #hunk.added > 0 then
